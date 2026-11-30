@@ -38,3 +38,42 @@ resource "juju_integration" "git_integrator_to_coordinator" {
     endpoint = "git"
   }
 }
+
+resource "juju_integration" "otel_collector_to_prometheus" {
+  count      = var.cos_model_uuid != "" && var.cos_configuration ? 1 : 0
+  model_uuid = var.airflow_model_uuid
+
+  application {
+    offer_url = one(module.cos_lite[*].offers.prometheus_receive_remote_write.url)
+  }
+  application {
+    name     = module.charmed_airflow.otel_collector_k8s.app_name
+    endpoint = "send-remote-write"
+  }
+}
+
+resource "juju_integration" "otel_collector_to_loki" {
+  count      = var.cos_model_uuid != "" && var.cos_configuration ? 1 : 0
+  model_uuid = var.airflow_model_uuid
+
+  application {
+    offer_url = one(module.cos_lite[*].offers.loki_logging.url)
+  }
+  application {
+    name     = module.charmed_airflow.otel_collector_k8s.app_name
+    endpoint = "send-loki-logs"
+  }
+}
+
+resource "juju_integration" "otel_collector_to_grafana" {
+  count      = var.cos_model_uuid != "" && var.cos_configuration ? 1 : 0
+  model_uuid = var.airflow_model_uuid
+
+  application {
+    offer_url = one(module.cos_lite[*].offers.grafana_dashboards.url)
+  }
+  application {
+    name     = module.charmed_airflow.otel_collector_k8s.app_name
+    endpoint = "grafana-dashboards-provider"
+  }
+}
