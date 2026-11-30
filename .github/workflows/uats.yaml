@@ -11,5 +11,5 @@ jobs:
     with:
       module-directory: .
       extra-snaps: astral-uv
-      just-targets: '["uats-identity", "uats-core-operations", "uats-kubernetes-executor"]'
+      just-targets: '["uats-identity", "uats-core-operations", "uats-kubernetes-executor", "uats-cos"]'
       timeout-minutes: 90

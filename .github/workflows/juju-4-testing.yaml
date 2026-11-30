@@ -22,7 +22,8 @@ jobs:
       test-commands: >-
         ["just uats-identity",
          "just uats-core-operations",
-         "just uats-kubernetes-executor"]
+         "just uats-kubernetes-executor",
+         "just uats-cos"]
       setup-command: |
         GOSS_VERSION="v0.4.10"
         base="https://github.com/goss-org/goss/releases/download/${GOSS_VERSION}"
