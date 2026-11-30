@@ -52,4 +52,3 @@ def cos_model(request: pytest.FixtureRequest):
     if request.session.testsfailed:
         log = juju_model.debug_log(limit=100)
         print(log, end="--- END OF COS MODEL LOGS ---")
-
