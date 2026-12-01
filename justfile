@@ -14,6 +14,7 @@ destroy-model model_name:
 [private]
 add-model model_name: (destroy-model model_name)
     juju add-model ${model_name}
+    juju model-config -m ${model_name} automatically-retry-hooks=true update-status-hook-interval=10s
 
 [private]
 initialize:
@@ -80,22 +81,24 @@ apply airflow_model_name variables_file="" identity_model_name="" cos_model_name
     terraform -chdir=terraform apply -auto-approve ${tf_vars}
 
 [private]
-install-jubilant:
-    uv tool install "jubilant>=1.13.0"
-
-[private]
-wait-for-active model_name: (install-jubilant)
+wait-for-active model_name:
     #!/usr/bin/env bash
     set -euxo pipefail
 
-    if ! jubilant wait 'jubilant.all_active(status)' \
-        --model "${model_name}" \
-        --error 'jubilant.any_error(status)' \
-        --timeout 900; then
-        echo "Timed out waiting for model ${model_name} to become active" >&2
-        exit 1
-    fi
-    echo "Model ${model_name} is active."
+    timeout=900
+    elapsed=0
+    interval=15
+    while [ ${elapsed} -lt ${timeout} ]; do
+        if juju wait-for model "${model_name}" \
+            --query='forEach(applications, app => app.status == "active")' \
+            --timeout=${interval}s 2>/dev/null; then
+            echo "Model ${model_name} is active."
+            exit 0
+        fi
+        elapsed=$((elapsed + interval))
+    done
+    echo "Timed out waiting for model ${model_name} to become active" >&2
+    exit 1
 
 [private]
 configure-fernet-key model_name:
