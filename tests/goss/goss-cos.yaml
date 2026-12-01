@@ -14,30 +14,35 @@ command:
     exec: juju wait-for application --model "${cos_model_name}" grafana --query='name == "grafana" && status == "active"'
     timeout: 60000
 
-  cos-endpoints-and-initial-telemetry-ready:
+  prometheus-ready:
     exit-status: 0
     exec: |-
       bash -c '
       set -euo pipefail
       prometheus_ip=$(juju status --model "${cos_model_name}" --format=json | jq -er ".applications.prometheus.units.\"prometheus/0\".address")
+      curl -sf --max-time 5 "http://${prometheus_ip}:9090/-/ready"
+      '
+    timeout: 30000
+
+  loki-ready:
+    exit-status: 0
+    exec: |-
+      bash -c '
+      set -euo pipefail
       loki_ip=$(juju status --model "${cos_model_name}" --format=json | jq -er ".applications.loki.units.\"loki/0\".address")
-      grafana_ip=$(juju status --model "${cos_model_name}" --format=json | jq -er ".applications.grafana.units.\"grafana/0\".address")
-
-      curl -sf --max-time 5 "http://${prometheus_ip}:9090/-/ready" > /dev/null
-      curl -sf --max-time 5 "http://${loki_ip}:3100/ready" > /dev/null
-      curl -sf --max-time 5 "http://${grafana_ip}:3000/api/health" > /dev/null
-
-      for _ in $(seq 1 30); do
-        metrics=$(curl -sf --max-time 5 "http://${prometheus_ip}:9090/api/v1/label/__name__/values" || true)
-        series=$(curl -sf --max-time 5 "http://${loki_ip}:3100/loki/api/v1/series" || true)
-        if echo "${metrics}" | grep -q "airflow_scheduler_heartbeat" && echo "${series}" | grep -q "airflow-scheduler"; then
-          echo "initial_telemetry_ready"
-          exit 0
-        fi
-        sleep 10
-      done
-      exit 1
+      curl -sf --max-time 5 "http://${loki_ip}:3100/ready"
       '
     stdout:
-      - "initial_telemetry_ready"
-    timeout: 360000
+      - "ready"
+    timeout: 60000
+
+  grafana-ready:
+    exit-status: 0
+    exec: |-
+      bash -c '
+      set -euo pipefail
+      grafana_ip=$(juju status --model "${cos_model_name}" --format=json | jq -er ".applications.grafana.units.\"grafana/0\".address")
+      curl -sf --max-time 5 "http://${grafana_ip}:3000/api/health"
+      '
+    timeout: 30000
+

@@ -64,7 +64,7 @@ module "git_integrator" {
 module "cos_lite" {
   count = var.cos_model_uuid != "" ? 1 : 0
 
-  source = "git::https://github.com/canonical/observability-stack//terraform/cos-lite?ref=main"
+  source = "git::https://github.com/canonical/observability-stack//terraform/cos-lite?ref=tf-cos-lite-3.1.3"
   model = {
     uuid = var.cos_model_uuid
   }

@@ -467,7 +467,7 @@ uats-kubernetes-executor airflow_model_name="airflow" pod_name="airflow-api-serv
 uats-cos airflow_model_name="airflow" cos_model_name="cos" dag_id="core_operations_sample_dag" failing_dag_id="cos_failing_sample_dag":
     #!/usr/bin/bash
     set -euxo pipefail
-    pid_file="/tmp/uats-core-operations-pf.pid"
+    pid_file="/tmp/uats-cos-pf.pid"
     trap '
         ec=$?
         [ -f "${pid_file}" ] && kill "$(cat ${pid_file})" 2>/dev/null || true
@@ -497,7 +497,8 @@ uats-cos airflow_model_name="airflow" cos_model_name="cos" dag_id="core_operatio
     just wait-dag-parsed ${airflow_model_name} ${pid_file} ${failing_dag_id} ${pod_name} 400
     just unpause-dag ${dag_id}
 
-    goss -g tests/goss/goss.yaml -g tests/goss/goss-cos.yaml validate
+    goss -g tests/goss/goss.yaml validate
+    goss -g tests/goss/goss-cos.yaml validate --retry-timeout 120s --sleep 5s
 
     uv tool run --python 3.12 tox -e uats-cos -- \
         --airflow-model="${airflow_model_name}" \

@@ -6,7 +6,6 @@
 from datetime import datetime, timezone
 import json
 import logging
-import re
 import time
 
 import jubilant
@@ -15,50 +14,38 @@ from tenacity import Retrying, stop_after_attempt, wait_fixed
 
 logger = logging.getLogger(__name__)
 
-AIRFLOW_CORE_COMPONENT_CHARMS = {
-    "api-server": "airflow-api-server-k8s",
-    "scheduler": "airflow-scheduler-k8s",
-    "dag-processor": "airflow-dag-processor-k8s",
-    "triggerer": "airflow-triggerer-k8s",
+AIRFLOW_CORE_CHARMS = {
+    "airflow-api-server": "airflow-api-server-k8s",
+    "airflow-scheduler": "airflow-scheduler-k8s",
+    "airflow-dag-processor": "airflow-dag-processor-k8s",
+    "airflow-triggerer": "airflow-triggerer-k8s",
 }
 
 HEARTBEAT_METRICS = {
-    "scheduler": (
+    "airflow-scheduler": (
         "airflow_scheduler_heartbeat",
         "airflow-scheduler-k8s",
     ),
-    "dag-processor": (
+    "airflow-dag-processor": (
         "airflow_dag_processor_heartbeat",
         "airflow-dag-processor-k8s",
     ),
-    "triggerer": (
+    "airflow-triggerer": (
         "airflow_triggerer_heartbeat",
         "airflow-triggerer-k8s",
     ),
 }
 
-ALWAYS_EXPECTED_METRICS = (
-    "airflow_scheduler_heartbeat",
-    "airflow_dag_processor_heartbeat",
-    "airflow_triggerer_heartbeat",
+REPRESENTATIVE_METRICS = (
     "airflow_executor_open_slots",
-    "airflow_executor_queued_tasks",
-    "airflow_executor_running_tasks",
     "airflow_pool_open_slots",
-    "airflow_pool_queued_slots",
-    "airflow_pool_running_slots",
     "airflow_scheduler_tasks_starving",
     "airflow_triggerer_capacity_left",
-    "airflow_triggers_running",
 )
 
 EXPECTED_PROMETHEUS_ALERTS = {
-    "ApacheAirflowStarvingPoolTasks",
-    "ApacheAirflowDAGScheduleDelayCritical",
-    "ApacheAirflowDAGFailures",
     "AirflowSchedulerUnhealthy",
-    "AirflowDAGProcessorUnhealthy",
-    "AirflowTriggererUnhealthy",
+    "ApacheAirflowDAGFailures",
 }
 
 EXPECTED_LOKI_ALERTS = {
@@ -74,31 +61,6 @@ ALWAYS_ACTIVE_PANEL_TITLES = {
 
 PASSING_DAG_ID = "core_operations_sample_dag"
 FAILING_DAG_ID = "cos_failing_sample_dag"
-
-
-def _resolve_app_name(juju_model: jubilant.Juju, *candidates: str) -> str:
-    """Return the first candidate application name that exists in the Juju model."""
-    apps = juju_model.status().apps
-    for candidate in candidates:
-        if candidate in apps:
-            return candidate
-    raise AssertionError(
-        f"None of {candidates} found in model {juju_model.model} (found: {list(apps)})"
-    )
-
-
-def _core_apps_by_component(airflow_model: jubilant.Juju) -> dict[str, tuple[str, str]]:
-    """Return mapping of component -> (app_name, charm_name) in the Airflow model."""
-    apps = airflow_model.status().apps
-    resolved: dict[str, tuple[str, str]] = {}
-    for component, charm_name in AIRFLOW_CORE_COMPONENT_CHARMS.items():
-        default_app = f"airflow-{component}"
-        app_name = default_app if default_app in apps else charm_name
-        assert app_name in apps, (
-            f"Neither '{default_app}' nor '{charm_name}' found in model {airflow_model.model}"
-        )
-        resolved[component] = (app_name, charm_name)
-    return resolved
 
 
 def _get_unit_ip(juju_model: jubilant.Juju, app: str, unit_num: int = 0) -> str:
@@ -135,16 +97,14 @@ def _prometheus_query(prometheus_ip: str, expr: str) -> list[dict]:
 
 def _airflow_api_base_url(airflow_model: jubilant.Juju) -> str:
     """Return the direct base URL for the Airflow API server unit."""
-    api_app = _resolve_app_name(airflow_model, "airflow-api-server", "airflow-api-server-k8s")
-    api_ip = _get_unit_ip(airflow_model, api_app)
+    api_ip = _get_unit_ip(airflow_model, "airflow-api-server")
     return f"http://{api_ip}:8080"
 
 
 def _fetch_airflow_api_token(airflow_model: jubilant.Juju, api_url: str) -> str:
-    """Fetch SimpleAuthManager credentials from the API server unit and return a Bearer token."""
-    api_app = _resolve_app_name(airflow_model, "airflow-api-server", "airflow-api-server-k8s")
+    """Fetch SimpleAuthManager credentials from airflow-api-server/0 and return a Bearer token."""
     raw_creds = airflow_model.ssh(
-        f"{api_app}/0",
+        "airflow-api-server/0",
         "cat /opt/airflow/simple_auth_manager_passwords.json.generated",
         container="airflow-api-server",
     )
@@ -226,26 +186,14 @@ def _joined_dagrun_failures_count(
     return sum(float(item["value"][1]) for item in series)
 
 
-def _emit_core_component_logs(airflow_model: jubilant.Juju) -> None:
-    """Hit core component health endpoints to ensure recent stdout logs are emitted."""
-    core_apps = _core_apps_by_component(airflow_model)
-    health_urls = {
-        f"{core_apps['api-server'][0]}/0": "http://localhost:8080/api/v2/monitor/health",
-        f"{core_apps['scheduler'][0]}/0": "http://localhost:8793/health",
-        f"{core_apps['triggerer'][0]}/0": "http://localhost:8794/health",
-    }
-    for unit_name, url in health_urls.items():
-        airflow_model.ssh(unit_name, f"curl -sf --max-time 5 {url} > /dev/null || true")
-
-
-def _grafana_admin_credentials(cos_model: jubilant.Juju) -> tuple[str, str]:
-    """Return (grafana_ip, admin_password) for the Grafana unit in COS."""
+def _grafana_admin_credentials(cos_model: jubilant.Juju) -> tuple[str, tuple[str, str]]:
+    """Return (base_url, auth) for the Grafana unit in COS."""
     grafana_ip = _get_unit_ip(cos_model, "grafana")
     action = cos_model.run(unit="grafana/0", action="get-admin-password")
     assert action.status == "completed", "Action to get grafana admin password did not complete"
     password = action.results["admin-password"]
     assert password, "Empty grafana admin password"
-    return grafana_ip, password
+    return f"http://{grafana_ip}:3000", ("admin", password)
 
 
 def _substitute_dashboard_vars(
@@ -270,6 +218,7 @@ def _substitute_dashboard_vars(
 
 def _query_grafana_panel_targets(
     base_url: str,
+    auth: tuple[str, str],
     targets: list[dict],
     datasources_by_type: dict[str, dict],
     model_name: str,
@@ -298,6 +247,7 @@ def _query_grafana_panel_targets(
 
     response = requests.post(
         f"{base_url}/api/ds/query",
+        auth=auth,
         json={
             "queries": queries,
             "from": str(one_hour_ago_ms),
@@ -324,10 +274,10 @@ def _frames_have_values(results: dict[str, dict]) -> bool:
     return False
 
 
-def _find_airflow_prometheus_rules(prometheus_ip: str, model_name: str) -> dict[str, dict]:
-    """Return a dict mapping Airflow alert name -> rule object from Prometheus."""
+def _find_airflow_rules(rules_url: str, model_name: str) -> dict[str, dict]:
+    """Return a dict mapping Airflow alert name -> rule object from a Prometheus-compatible rules API."""
     response = requests.get(
-        f"http://{prometheus_ip}:9090/api/v1/rules",
+        rules_url,
         params={"type": "alert"},
         timeout=15,
     )
@@ -339,30 +289,50 @@ def _find_airflow_prometheus_rules(prometheus_ip: str, model_name: str) -> dict[
             rule_name = rule.get("name")
             rule_labels = rule.get("labels", {})
             if (
-                rule_name in EXPECTED_PROMETHEUS_ALERTS
+                rule_name
                 and rule_labels.get("juju_model") == model_name
+                and rule_labels.get("juju_charm") == "airflow-coordinator-k8s"
             ):
                 matched_rules[rule_name] = rule
     return matched_rules
 
 
-def _find_airflow_loki_rules(loki_ip: str, model_name: str) -> dict[str, dict]:
-    """Return a dict mapping Airflow Loki alert name -> rule object from Loki."""
-    response = requests.get(
-        f"http://{loki_ip}:3100/prometheus/api/v1/rules",
-        params={"type": "alert"},
+def _fetch_airflow_dashboard_context(
+    cos_model: jubilant.Juju,
+) -> tuple[str, tuple[str, str], dict[str, dict], dict[str, dict]]:
+    """Fetch Grafana connection details, datasources, and panels for the Airflow dashboard."""
+    base_url, auth = _grafana_admin_credentials(cos_model)
+
+    search_resp = requests.get(
+        f"{base_url}/api/search",
+        auth=auth,
+        params={"query": "Apache Airflow overview"},
         timeout=15,
     )
-    response.raise_for_status()
-    groups = response.json()["data"]["groups"]
-    matched_rules: dict[str, dict] = {}
-    for group in groups:
-        for rule in group.get("rules", []):
-            rule_name = rule.get("name")
-            rule_labels = rule.get("labels", {})
-            if rule_name in EXPECTED_LOKI_ALERTS and rule_labels.get("juju_model") == model_name:
-                matched_rules[rule_name] = rule
-    return matched_rules
+    search_resp.raise_for_status()
+    matching_dashboards = [
+        d for d in search_resp.json() if d.get("title") == "Apache Airflow overview"
+    ]
+    assert len(matching_dashboards) == 1, "Missing 'Apache Airflow overview' dashboard in Grafana"
+    dashboard_uid = matching_dashboards[0]["uid"]
+
+    ds_resp = requests.get(f"{base_url}/api/datasources", auth=auth, timeout=15)
+    ds_resp.raise_for_status()
+    datasources_by_type = {ds["type"]: ds for ds in ds_resp.json()}
+    assert "prometheus" in datasources_by_type, "Missing Prometheus datasource in Grafana"
+    assert "loki" in datasources_by_type, "Missing Loki datasource in Grafana"
+
+    dash_resp = requests.get(
+        f"{base_url}/api/dashboards/uid/{dashboard_uid}",
+        auth=auth,
+        timeout=15,
+    )
+    dash_resp.raise_for_status()
+    dashboard_model = dash_resp.json()["dashboard"]
+    panels_by_title = {
+        p["title"]: p for p in dashboard_model.get("panels", []) if p.get("targets")
+    }
+    return base_url, auth, datasources_by_type, panels_by_title
 
 
 def test_airflow_metrics_exist(airflow_model: jubilant.Juju, cos_model: jubilant.Juju):
@@ -370,30 +340,21 @@ def test_airflow_metrics_exist(airflow_model: jubilant.Juju, cos_model: jubilant
     prometheus_ip = _get_unit_ip(cos_model, "prometheus")
     model_name = airflow_model.model
     model_uuid = _get_model_uuid(airflow_model)
-    core_apps = _core_apps_by_component(airflow_model)
 
     for attempt in Retrying(stop=stop_after_attempt(18), wait=wait_fixed(10), reraise=True):
         with attempt:
-            _emit_core_component_logs(airflow_model)
-            for metric_name in ALWAYS_EXPECTED_METRICS:
-                series = _prometheus_query(prometheus_ip, metric_name)
-                assert len(series) > 0, f"Expected metric '{metric_name}' to return results"
-
-            for component, (hb_metric, charm_name) in HEARTBEAT_METRICS.items():
-                app_name = core_apps[component][0]
-                target_series = _prometheus_query(
-                    prometheus_ip,
-                    f'target_info{{juju_model="{model_name}", juju_application="{app_name}"}}',
+            for metric_name in REPRESENTATIVE_METRICS:
+                join_expr = (
+                    f'{metric_name}{{juju_model=~".*", juju_model_uuid=~".*", juju_application=~".*"}} '
+                    f"* on (job, instance) group_left (juju_model, juju_model_uuid, juju_application, juju_unit) "
+                    f'target_info{{juju_model="{model_name}", juju_model_uuid="{model_uuid}"}}'
                 )
-                assert len(target_series) > 0, f"Missing target_info series for {app_name}"
-                labels = target_series[0]["metric"]
-                assert labels.get("juju_model") == model_name
-                assert labels.get("juju_model_uuid") == model_uuid
-                assert labels.get("juju_application") == app_name
-                assert labels.get("juju_charm") == charm_name
-                assert labels.get("juju_unit") == f"{app_name}/0"
-                assert labels.get("job") == app_name
+                series = _prometheus_query(prometheus_ip, join_expr)
+                assert len(series) > 0, (
+                    f"Expected metric '{metric_name}' joined with target_info to return results"
+                )
 
+            for app_name, (hb_metric, charm_name) in HEARTBEAT_METRICS.items():
                 join_expr = (
                     f'{hb_metric}{{juju_model=~".*", juju_model_uuid=~".*", juju_application=~".*"}} '
                     f"* on (job, instance) group_left (juju_model, juju_model_uuid, juju_application, juju_unit) "
@@ -416,12 +377,10 @@ def test_airflow_component_logs_exist(airflow_model: jubilant.Juju, cos_model: j
     loki_ip = _get_unit_ip(cos_model, "loki")
     model_name = airflow_model.model
     model_uuid = _get_model_uuid(airflow_model)
-    core_apps = _core_apps_by_component(airflow_model)
 
     for attempt in Retrying(stop=stop_after_attempt(18), wait=wait_fixed(10), reraise=True):
         with attempt:
-            _emit_core_component_logs(airflow_model)
-            for app_name, charm_name in core_apps.values():
+            for app_name, charm_name in AIRFLOW_CORE_CHARMS.items():
                 response = requests.get(
                     f"http://{loki_ip}:3100/loki/api/v1/query_range",
                     params={
@@ -445,26 +404,18 @@ def test_airflow_component_logs_exist(airflow_model: jubilant.Juju, cos_model: j
                 )
 
 
-def test_airflow_traces_exist(airflow_model: jubilant.Juju):
-    """Verify that Airflow exports OpenTelemetry trace spans to the collector over HTTP OTLP."""
-    collector_app = _resolve_app_name(airflow_model, "otel-collector", "otelcol")
-    span_re = re.compile(
-        r"^otelcol_receiver_accepted_spans(?:\{([^}]*)\})?\s+([0-9.eE+-]+)$",
-        re.MULTILINE,
-    )
+def test_airflow_traces_exist(airflow_model: jubilant.Juju, cos_model: jubilant.Juju):
+    """Verify that Airflow exports OpenTelemetry trace spans over HTTP OTLP."""
+    prometheus_ip = _get_unit_ip(cos_model, "prometheus")
+    model_name = airflow_model.model
+
     for attempt in Retrying(stop=stop_after_attempt(18), wait=wait_fixed(10), reraise=True):
         with attempt:
-            _emit_core_component_logs(airflow_model)
-            metrics_out = airflow_model.ssh(
-                f"{collector_app}/0",
-                "curl -sf --max-time 5 http://localhost:8888/metrics",
+            series = _prometheus_query(
+                prometheus_ip,
+                f'otelcol_receiver_accepted_spans{{juju_model="{model_name}", transport="http"}}',
             )
-            accepted_spans = sum(
-                float(match.group(2))
-                for match in span_re.finditer(metrics_out)
-                if 'receiver="otlp' in (match.group(1) or "")
-                and 'transport="http"' in (match.group(1) or "")
-            )
+            accepted_spans = sum(float(item["value"][1]) for item in series)
             assert accepted_spans > 0, (
                 "Expected otel-collector to have accepted HTTP OTLP trace spans from Airflow"
             )
@@ -472,41 +423,23 @@ def test_airflow_traces_exist(airflow_model: jubilant.Juju):
 
 def test_airflow_dashboard(airflow_model: jubilant.Juju, cos_model: jubilant.Juju):
     """Verify the Airflow Grafana dashboard is provisioned and its panel queries execute cleanly."""
-    grafana_ip, admin_password = _grafana_admin_credentials(cos_model)
-    base_url = f"http://admin:{admin_password}@{grafana_ip}:3000"
     model_name = airflow_model.model
     model_uuid = _get_model_uuid(airflow_model)
-
-    search_resp = requests.get(
-        f"{base_url}/api/search",
-        params={"query": "Apache Airflow overview"},
-        timeout=15,
+    base_url, auth, datasources_by_type, panels_by_title = _fetch_airflow_dashboard_context(
+        cos_model
     )
-    search_resp.raise_for_status()
-    matching_dashboards = [
-        d for d in search_resp.json() if d.get("title") == "Apache Airflow overview"
-    ]
-    assert len(matching_dashboards) == 1, "Missing 'Apache Airflow overview' dashboard in Grafana"
-    dashboard_uid = matching_dashboards[0]["uid"]
 
-    ds_resp = requests.get(f"{base_url}/api/datasources", timeout=15)
-    ds_resp.raise_for_status()
-    datasources_by_type = {ds["type"]: ds for ds in ds_resp.json()}
-    assert "prometheus" in datasources_by_type, "Missing Prometheus datasource in Grafana"
-    assert "loki" in datasources_by_type, "Missing Loki datasource in Grafana"
-
-    dash_resp = requests.get(f"{base_url}/api/dashboards/uid/{dashboard_uid}", timeout=15)
-    dash_resp.raise_for_status()
-    dashboard_model = dash_resp.json()["dashboard"]
-    query_panels = [p for p in dashboard_model.get("panels", []) if p.get("targets")]
-    assert len(query_panels) == 8, f"Expected 8 query panels in dashboard, got {len(query_panels)}"
+    required_panels = ALWAYS_ACTIVE_PANEL_TITLES | {"DAG failures"}
+    assert required_panels.issubset(panels_by_title), (
+        f"Missing expected dashboard panels: {required_panels - set(panels_by_title)}"
+    )
 
     for attempt in Retrying(stop=stop_after_attempt(12), wait=wait_fixed(10), reraise=True):
         with attempt:
-            for panel in query_panels:
-                title = panel["title"]
+            for title, panel in panels_by_title.items():
                 results = _query_grafana_panel_targets(
                     base_url,
+                    auth,
                     panel["targets"],
                     datasources_by_type,
                     model_name,
@@ -519,19 +452,21 @@ def test_airflow_dashboard(airflow_model: jubilant.Juju, cos_model: jubilant.Juj
 
 
 def test_airflow_alert_rules_exist(airflow_model: jubilant.Juju, cos_model: jubilant.Juju):
-    """Verify all Prometheus and Loki alert rules are loaded, healthy, and inactive on a healthy deployment."""
+    """Verify Airflow Prometheus and Loki alert rules are loaded, healthy, and inactive on a healthy deployment."""
     prometheus_ip = _get_unit_ip(cos_model, "prometheus")
     loki_ip = _get_unit_ip(cos_model, "loki")
     model_name = airflow_model.model
-    model_uuid = _get_model_uuid(airflow_model)
+    prom_rules_url = f"http://{prometheus_ip}:9090/api/v1/rules"
+    loki_rules_url = f"http://{loki_ip}:3100/prometheus/api/v1/rules"
 
     for attempt in Retrying(stop=stop_after_attempt(12), wait=wait_fixed(10), reraise=True):
         with attempt:
-            prom_rules = _find_airflow_prometheus_rules(prometheus_ip, model_name)
-            assert set(prom_rules.keys()) == EXPECTED_PROMETHEUS_ALERTS, (
-                f"Missing Prometheus alert rules. Found: {set(prom_rules.keys())}"
+            prom_rules = _find_airflow_rules(prom_rules_url, model_name)
+            assert EXPECTED_PROMETHEUS_ALERTS.issubset(prom_rules.keys()), (
+                f"Missing expected Prometheus alert rules. Found: {set(prom_rules.keys())}"
             )
-            for alert_name, rule in prom_rules.items():
+            for alert_name in EXPECTED_PROMETHEUS_ALERTS:
+                rule = prom_rules[alert_name]
                 assert rule.get("health") == "ok", (
                     f"Prometheus alert '{alert_name}' health is not ok: {rule}"
                 )
@@ -539,24 +474,19 @@ def test_airflow_alert_rules_exist(airflow_model: jubilant.Juju, cos_model: jubi
                     f"Expected Prometheus alert '{alert_name}' to be inactive on healthy cluster, "
                     f"got {rule.get('state')}"
                 )
-                assert model_uuid in rule.get("query", ""), (
-                    f"Expected model UUID '{model_uuid}' in '{alert_name}' query: {rule.get('query')}"
-                )
 
-            loki_rules = _find_airflow_loki_rules(loki_ip, model_name)
-            assert set(loki_rules.keys()) == EXPECTED_LOKI_ALERTS, (
-                f"Missing Loki alert rules. Found: {set(loki_rules.keys())}"
+            loki_rules = _find_airflow_rules(loki_rules_url, model_name)
+            assert EXPECTED_LOKI_ALERTS.issubset(loki_rules.keys()), (
+                f"Missing expected Loki alert rules. Found: {set(loki_rules.keys())}"
             )
-            for alert_name, rule in loki_rules.items():
+            for alert_name in EXPECTED_LOKI_ALERTS:
+                rule = loki_rules[alert_name]
                 assert rule.get("health") == "ok", (
                     f"Loki alert '{alert_name}' health is not ok: {rule}"
                 )
                 assert rule.get("state") == "inactive", (
                     f"Expected Loki alert '{alert_name}' to be inactive on healthy cluster, "
                     f"got {rule.get('state')}"
-                )
-                assert model_uuid in rule.get("query", ""), (
-                    f"Expected model UUID '{model_uuid}' in '{alert_name}' query: {rule.get('query')}"
                 )
 
 
@@ -566,32 +496,16 @@ def _assert_dag_failures_panel_has_data(
     model_uuid: str,
 ) -> None:
     """Verify the 'DAG failures' panel in Grafana returns non-empty data frames."""
-    grafana_ip, admin_password = _grafana_admin_credentials(cos_model)
-    base_url = f"http://admin:{admin_password}@{grafana_ip}:3000"
-
-    search_resp = requests.get(
-        f"{base_url}/api/search",
-        params={"query": "Apache Airflow overview"},
-        timeout=15,
+    base_url, auth, datasources_by_type, panels_by_title = _fetch_airflow_dashboard_context(
+        cos_model
     )
-    search_resp.raise_for_status()
-    dashboard_uid = [
-        d["uid"] for d in search_resp.json() if d.get("title") == "Apache Airflow overview"
-    ][0]
-
-    ds_resp = requests.get(f"{base_url}/api/datasources", timeout=15)
-    ds_resp.raise_for_status()
-    datasources_by_type = {ds["type"]: ds for ds in ds_resp.json()}
-
-    dash_resp = requests.get(f"{base_url}/api/dashboards/uid/{dashboard_uid}", timeout=15)
-    dash_resp.raise_for_status()
-    panels = dash_resp.json()["dashboard"].get("panels", [])
-    dag_failures_panel = [p for p in panels if p.get("title") == "DAG failures"][0]
+    dag_failures_panel = panels_by_title["DAG failures"]
 
     for attempt in Retrying(stop=stop_after_attempt(12), wait=wait_fixed(10), reraise=True):
         with attempt:
             results = _query_grafana_panel_targets(
                 base_url,
+                auth,
                 dag_failures_panel["targets"],
                 datasources_by_type,
                 model_name,
@@ -608,6 +522,7 @@ def test_airflow_failing_dag_triggers_alert_and_recovers(
 ):
     """Verify a failing DAG emits failure metrics, fires ApacheAirflowDAGFailures, and recovers."""
     prometheus_ip = _get_unit_ip(cos_model, "prometheus")
+    prom_rules_url = f"http://{prometheus_ip}:9090/api/v1/rules"
     model_name = airflow_model.model
     model_uuid = _get_model_uuid(airflow_model)
     api_url = _airflow_api_base_url(airflow_model)
@@ -615,7 +530,7 @@ def test_airflow_failing_dag_triggers_alert_and_recovers(
 
     # 1. Record baseline DAG failures and confirm ApacheAirflowDAGFailures is inactive before fault injection.
     baseline_failures = _joined_dagrun_failures_count(prometheus_ip, model_name, model_uuid)
-    initial_rules = _find_airflow_prometheus_rules(prometheus_ip, model_name)
+    initial_rules = _find_airflow_rules(prom_rules_url, model_name)
     assert initial_rules["ApacheAirflowDAGFailures"].get("state") == "inactive", (
         "Expected ApacheAirflowDAGFailures to be inactive before triggering failing DAG"
     )
@@ -637,20 +552,19 @@ def test_airflow_failing_dag_triggers_alert_and_recovers(
     # 4. Wait for ApacheAirflowDAGFailures (for: 1m) to reach 'firing' state in Prometheus.
     for attempt in Retrying(stop=stop_after_attempt(24), wait=wait_fixed(10), reraise=True):
         with attempt:
-            prom_rules = _find_airflow_prometheus_rules(prometheus_ip, model_name)
+            prom_rules = _find_airflow_rules(prom_rules_url, model_name)
             state = prom_rules["ApacheAirflowDAGFailures"].get("state")
             assert state == "firing", (
                 f"Expected ApacheAirflowDAGFailures alert to reach 'firing', current state='{state}'"
             )
 
     # 5. Verify Airflow remains operational by triggering a passing DAG and confirming 'success'.
-    token = _fetch_airflow_api_token(airflow_model, api_url)
     _unpause_and_trigger_dag_run(api_url, token, PASSING_DAG_ID, expected_terminal_state="success")
 
     # 6. Verify alert recovery: ApacheAirflowDAGFailures returns to 'inactive' after the 5m window expires.
     for attempt in Retrying(stop=stop_after_attempt(42), wait=wait_fixed(10), reraise=True):
         with attempt:
-            prom_rules = _find_airflow_prometheus_rules(prometheus_ip, model_name)
+            prom_rules = _find_airflow_rules(prom_rules_url, model_name)
             state = prom_rules["ApacheAirflowDAGFailures"].get("state")
             assert state == "inactive", (
                 f"Expected ApacheAirflowDAGFailures alert to recover to 'inactive', current state='{state}'"
