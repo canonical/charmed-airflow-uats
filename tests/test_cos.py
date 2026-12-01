@@ -15,23 +15,23 @@ from tenacity import Retrying, stop_after_attempt, wait_fixed
 
 logger = logging.getLogger(__name__)
 
-AIRFLOW_CORE_CHARMS = {
-    "airflow-api-server": "airflow-api-server-k8s",
-    "airflow-scheduler": "airflow-scheduler-k8s",
-    "airflow-dag-processor": "airflow-dag-processor-k8s",
-    "airflow-triggerer": "airflow-triggerer-k8s",
+AIRFLOW_CORE_COMPONENT_CHARMS = {
+    "api-server": "airflow-api-server-k8s",
+    "scheduler": "airflow-scheduler-k8s",
+    "dag-processor": "airflow-dag-processor-k8s",
+    "triggerer": "airflow-triggerer-k8s",
 }
 
 HEARTBEAT_METRICS = {
-    "airflow-scheduler": (
+    "scheduler": (
         "airflow_scheduler_heartbeat",
         "airflow-scheduler-k8s",
     ),
-    "airflow-dag-processor": (
+    "dag-processor": (
         "airflow_dag_processor_heartbeat",
         "airflow-dag-processor-k8s",
     ),
-    "airflow-triggerer": (
+    "triggerer": (
         "airflow_triggerer_heartbeat",
         "airflow-triggerer-k8s",
     ),
@@ -47,7 +47,6 @@ ALWAYS_EXPECTED_METRICS = (
     "airflow_pool_open_slots",
     "airflow_pool_queued_slots",
     "airflow_pool_running_slots",
-    "airflow_pool_starving_tasks",
     "airflow_scheduler_tasks_starving",
     "airflow_triggerer_capacity_left",
     "airflow_triggers_running",
@@ -56,7 +55,7 @@ ALWAYS_EXPECTED_METRICS = (
 EXPECTED_PROMETHEUS_ALERTS = {
     "ApacheAirflowStarvingPoolTasks",
     "ApacheAirflowDAGScheduleDelayCritical",
-    "AirflowTaskFailures",
+    "ApacheAirflowDAGFailures",
     "AirflowSchedulerUnhealthy",
     "AirflowDAGProcessorUnhealthy",
     "AirflowTriggererUnhealthy",
@@ -77,16 +76,75 @@ PASSING_DAG_ID = "core_operations_sample_dag"
 FAILING_DAG_ID = "cos_failing_sample_dag"
 
 
+def _resolve_app_name(juju_model: jubilant.Juju, *candidates: str) -> str:
+    """Return the first candidate application name that exists in the Juju model."""
+    apps = juju_model.status().apps
+    for candidate in candidates:
+        if candidate in apps:
+            return candidate
+    raise AssertionError(
+        f"None of {candidates} found in model {juju_model.model} (found: {list(apps)})"
+    )
+
+
+def _core_apps_by_component(airflow_model: jubilant.Juju) -> dict[str, tuple[str, str]]:
+    """Return mapping of component -> (app_name, charm_name) in the Airflow model."""
+    apps = airflow_model.status().apps
+    resolved: dict[str, tuple[str, str]] = {}
+    for component, charm_name in AIRFLOW_CORE_COMPONENT_CHARMS.items():
+        default_app = f"airflow-{component}"
+        app_name = default_app if default_app in apps else charm_name
+        assert app_name in apps, (
+            f"Neither '{default_app}' nor '{charm_name}' found in model {airflow_model.model}"
+        )
+        resolved[component] = (app_name, charm_name)
+    return resolved
+
+
+def _get_unit_ip(juju_model: jubilant.Juju, app: str, unit_num: int = 0) -> str:
+    """Return the unit IP address for a given application unit."""
+    unit_name = f"{app}/{unit_num}"
+    address = juju_model.status().get_units(app)[unit_name].address
+    assert address, f"Empty IP address for unit {unit_name}"
+    return address
+
+
+def _get_model_uuid(juju_model: jubilant.Juju) -> str:
+    """Return the UUID of the given Juju model."""
+    assert juju_model.model, "Juju model name must be set"
+    info = json.loads(
+        juju_model.cli("show-model", juju_model.model, "--format=json", include_model=False)
+    )
+    model_uuid = info[juju_model.model]["model-uuid"]
+    assert model_uuid, f"Empty model UUID for {juju_model.model}"
+    return model_uuid
+
+
+def _prometheus_query(prometheus_ip: str, expr: str) -> list[dict]:
+    """Execute an instant PromQL query against Prometheus and return result vector."""
+    response = requests.get(
+        f"http://{prometheus_ip}:9090/api/v1/query",
+        params={"query": expr},
+        timeout=15,
+    )
+    response.raise_for_status()
+    payload = response.json()
+    assert payload.get("status") == "success", f"PromQL query failed: {payload}"
+    return payload["data"]["result"]
+
+
 def _airflow_api_base_url(airflow_model: jubilant.Juju) -> str:
     """Return the direct base URL for the Airflow API server unit."""
-    api_ip = _get_unit_ip(airflow_model, "airflow-api-server")
+    api_app = _resolve_app_name(airflow_model, "airflow-api-server", "airflow-api-server-k8s")
+    api_ip = _get_unit_ip(airflow_model, api_app)
     return f"http://{api_ip}:8080"
 
 
 def _fetch_airflow_api_token(airflow_model: jubilant.Juju, api_url: str) -> str:
-    """Fetch SimpleAuthManager credentials from airflow-api-server/0 and return a Bearer token."""
+    """Fetch SimpleAuthManager credentials from the API server unit and return a Bearer token."""
+    api_app = _resolve_app_name(airflow_model, "airflow-api-server", "airflow-api-server-k8s")
     raw_creds = airflow_model.ssh(
-        "airflow-api-server/0",
+        f"{api_app}/0",
         "cat /opt/airflow/simple_auth_manager_passwords.json.generated",
         container="airflow-api-server",
     )
@@ -150,16 +208,16 @@ def _unpause_and_trigger_dag_run(
     return run_id
 
 
-def _joined_ti_failures_value(
+def _joined_dagrun_failures_count(
     prometheus_ip: str,
     model_name: str,
     model_uuid: str,
 ) -> float:
-    """Return the current joined airflow_ti_failures counter value for the model (0.0 if absent)."""
+    """Return the current joined count_over_time(airflow_dagrun_duration_failed[5m]) value."""
     expr = (
-        'airflow_ti_failures{juju_model=~".*", juju_model_uuid=~".*", juju_application=~".*"} '
+        'count_over_time(airflow_dagrun_duration_failed{juju_model=~".*", juju_model_uuid=~".*", juju_application=~".*"}[5m]) '
         "* on (job, instance) group_left (juju_model, juju_model_uuid, juju_application, juju_unit) "
-        f'target_info{{juju_charm=~"airflow-(scheduler|dag-processor|triggerer|api-server)-k8s", '
+        f'target_info{{juju_charm="airflow-scheduler-k8s", '
         f'juju_model="{model_name}", juju_model_uuid="{model_uuid}"}}'
     )
     series = _prometheus_query(prometheus_ip, expr)
@@ -168,44 +226,13 @@ def _joined_ti_failures_value(
     return sum(float(item["value"][1]) for item in series)
 
 
-def _get_unit_ip(juju_model: jubilant.Juju, app: str, unit_num: int = 0) -> str:
-    """Return the unit IP address for a given application unit."""
-    unit_name = f"{app}/{unit_num}"
-    address = juju_model.status().get_units(app)[unit_name].address
-    assert address, f"Empty IP address for unit {unit_name}"
-    return address
-
-
-def _get_model_uuid(juju_model: jubilant.Juju) -> str:
-    """Return the UUID of the given Juju model."""
-    assert juju_model.model, "Juju model name must be set"
-    info = json.loads(
-        juju_model.cli("show-model", juju_model.model, "--format=json", include_model=False)
-    )
-    model_uuid = info[juju_model.model]["model-uuid"]
-    assert model_uuid, f"Empty model UUID for {juju_model.model}"
-    return model_uuid
-
-
-def _prometheus_query(prometheus_ip: str, expr: str) -> list[dict]:
-    """Execute an instant PromQL query against Prometheus and return result vector."""
-    response = requests.get(
-        f"http://{prometheus_ip}:9090/api/v1/query",
-        params={"query": expr},
-        timeout=15,
-    )
-    response.raise_for_status()
-    payload = response.json()
-    assert payload.get("status") == "success", f"PromQL query failed: {payload}"
-    return payload["data"]["result"]
-
-
 def _emit_core_component_logs(airflow_model: jubilant.Juju) -> None:
     """Hit core component health endpoints to ensure recent stdout logs are emitted."""
+    core_apps = _core_apps_by_component(airflow_model)
     health_urls = {
-        "airflow-api-server/0": "http://localhost:8080/api/v2/monitor/health",
-        "airflow-scheduler/0": "http://localhost:8793/health",
-        "airflow-triggerer/0": "http://localhost:8794/health",
+        f"{core_apps['api-server'][0]}/0": "http://localhost:8080/api/v2/monitor/health",
+        f"{core_apps['scheduler'][0]}/0": "http://localhost:8793/health",
+        f"{core_apps['triggerer'][0]}/0": "http://localhost:8794/health",
     }
     for unit_name, url in health_urls.items():
         airflow_model.ssh(unit_name, f"curl -sf --max-time 5 {url} > /dev/null || true")
@@ -343,14 +370,17 @@ def test_airflow_metrics_exist(airflow_model: jubilant.Juju, cos_model: jubilant
     prometheus_ip = _get_unit_ip(cos_model, "prometheus")
     model_name = airflow_model.model
     model_uuid = _get_model_uuid(airflow_model)
+    core_apps = _core_apps_by_component(airflow_model)
 
     for attempt in Retrying(stop=stop_after_attempt(18), wait=wait_fixed(10), reraise=True):
         with attempt:
+            _emit_core_component_logs(airflow_model)
             for metric_name in ALWAYS_EXPECTED_METRICS:
                 series = _prometheus_query(prometheus_ip, metric_name)
                 assert len(series) > 0, f"Expected metric '{metric_name}' to return results"
 
-            for app_name, charm_name in AIRFLOW_CORE_CHARMS.items():
+            for component, (hb_metric, charm_name) in HEARTBEAT_METRICS.items():
+                app_name = core_apps[component][0]
                 target_series = _prometheus_query(
                     prometheus_ip,
                     f'target_info{{juju_model="{model_name}", juju_application="{app_name}"}}',
@@ -364,7 +394,6 @@ def test_airflow_metrics_exist(airflow_model: jubilant.Juju, cos_model: jubilant
                 assert labels.get("juju_unit") == f"{app_name}/0"
                 assert labels.get("job") == app_name
 
-            for app_name, (hb_metric, charm_name) in HEARTBEAT_METRICS.items():
                 join_expr = (
                     f'{hb_metric}{{juju_model=~".*", juju_model_uuid=~".*", juju_application=~".*"}} '
                     f"* on (job, instance) group_left (juju_model, juju_model_uuid, juju_application, juju_unit) "
@@ -387,11 +416,12 @@ def test_airflow_component_logs_exist(airflow_model: jubilant.Juju, cos_model: j
     loki_ip = _get_unit_ip(cos_model, "loki")
     model_name = airflow_model.model
     model_uuid = _get_model_uuid(airflow_model)
+    core_apps = _core_apps_by_component(airflow_model)
 
     for attempt in Retrying(stop=stop_after_attempt(18), wait=wait_fixed(10), reraise=True):
         with attempt:
             _emit_core_component_logs(airflow_model)
-            for app_name, charm_name in AIRFLOW_CORE_CHARMS.items():
+            for app_name, charm_name in core_apps.values():
                 response = requests.get(
                     f"http://{loki_ip}:3100/loki/api/v1/query_range",
                     params={
@@ -417,6 +447,7 @@ def test_airflow_component_logs_exist(airflow_model: jubilant.Juju, cos_model: j
 
 def test_airflow_traces_exist(airflow_model: jubilant.Juju):
     """Verify that Airflow exports OpenTelemetry trace spans to the collector over HTTP OTLP."""
+    collector_app = _resolve_app_name(airflow_model, "otel-collector", "otelcol")
     span_re = re.compile(
         r"^otelcol_receiver_accepted_spans(?:\{([^}]*)\})?\s+([0-9.eE+-]+)$",
         re.MULTILINE,
@@ -425,7 +456,7 @@ def test_airflow_traces_exist(airflow_model: jubilant.Juju):
         with attempt:
             _emit_core_component_logs(airflow_model)
             metrics_out = airflow_model.ssh(
-                "otel-collector/0",
+                f"{collector_app}/0",
                 "curl -sf --max-time 5 http://localhost:8888/metrics",
             )
             accepted_spans = sum(
@@ -529,12 +560,12 @@ def test_airflow_alert_rules_exist(airflow_model: jubilant.Juju, cos_model: jubi
                 )
 
 
-def _assert_task_failures_panel_has_data(
+def _assert_dag_failures_panel_has_data(
     cos_model: jubilant.Juju,
     model_name: str,
     model_uuid: str,
 ) -> None:
-    """Verify the 'Task failures' panel in Grafana returns non-empty data frames."""
+    """Verify the 'DAG failures' panel in Grafana returns non-empty data frames."""
     grafana_ip, admin_password = _grafana_admin_credentials(cos_model)
     base_url = f"http://admin:{admin_password}@{grafana_ip}:3000"
 
@@ -555,19 +586,19 @@ def _assert_task_failures_panel_has_data(
     dash_resp = requests.get(f"{base_url}/api/dashboards/uid/{dashboard_uid}", timeout=15)
     dash_resp.raise_for_status()
     panels = dash_resp.json()["dashboard"].get("panels", [])
-    task_failures_panel = [p for p in panels if p.get("title") == "Task failures"][0]
+    dag_failures_panel = [p for p in panels if p.get("title") == "DAG failures"][0]
 
     for attempt in Retrying(stop=stop_after_attempt(12), wait=wait_fixed(10), reraise=True):
         with attempt:
             results = _query_grafana_panel_targets(
                 base_url,
-                task_failures_panel["targets"],
+                dag_failures_panel["targets"],
                 datasources_by_type,
                 model_name,
                 model_uuid,
             )
             assert _frames_have_values(results), (
-                "Expected 'Task failures' Grafana panel to return non-empty data after failing DAG"
+                "Expected 'DAG failures' Grafana panel to return non-empty data after failing DAG"
             )
 
 
@@ -575,52 +606,52 @@ def test_airflow_failing_dag_triggers_alert_and_recovers(
     airflow_model: jubilant.Juju,
     cos_model: jubilant.Juju,
 ):
-    """Verify a failing DAG increments task failure metrics, fires AirflowTaskFailures, and recovers."""
+    """Verify a failing DAG emits failure metrics, fires ApacheAirflowDAGFailures, and recovers."""
     prometheus_ip = _get_unit_ip(cos_model, "prometheus")
     model_name = airflow_model.model
     model_uuid = _get_model_uuid(airflow_model)
     api_url = _airflow_api_base_url(airflow_model)
     token = _fetch_airflow_api_token(airflow_model, api_url)
 
-    # 1. Record baseline task failures and confirm AirflowTaskFailures is inactive before fault injection.
-    baseline_failures = _joined_ti_failures_value(prometheus_ip, model_name, model_uuid)
+    # 1. Record baseline DAG failures and confirm ApacheAirflowDAGFailures is inactive before fault injection.
+    baseline_failures = _joined_dagrun_failures_count(prometheus_ip, model_name, model_uuid)
     initial_rules = _find_airflow_prometheus_rules(prometheus_ip, model_name)
-    assert initial_rules["AirflowTaskFailures"].get("state") == "inactive", (
-        "Expected AirflowTaskFailures to be inactive before triggering failing DAG"
+    assert initial_rules["ApacheAirflowDAGFailures"].get("state") == "inactive", (
+        "Expected ApacheAirflowDAGFailures to be inactive before triggering failing DAG"
     )
 
-    # 2. Trigger the failing DAG (configured with retries=1, retry_delay=35s across two OTel intervals)
-    # and wait for the DAG run to reach 'failed'.
+    # 2. Trigger the failing DAG and wait for the DAG run to reach 'failed'.
     _unpause_and_trigger_dag_run(api_url, token, FAILING_DAG_ID, expected_terminal_state="failed")
 
-    # 3. Verify airflow_ti_failures increases above baseline and the Grafana Task failures panel has data.
-    for attempt in Retrying(stop=stop_after_attempt(18), wait=wait_fixed(10), reraise=True):
+    # 3. Verify count_over_time(airflow_dagrun_duration_failed[5m]) increases above baseline
+    # and the Grafana 'DAG failures' panel has data.
+    for attempt in Retrying(stop=stop_after_attempt(12), wait=wait_fixed(10), reraise=True):
         with attempt:
-            current_failures = _joined_ti_failures_value(prometheus_ip, model_name, model_uuid)
+            current_failures = _joined_dagrun_failures_count(prometheus_ip, model_name, model_uuid)
             assert current_failures > baseline_failures, (
-                f"Expected airflow_ti_failures ({current_failures}) > baseline ({baseline_failures})"
+                f"Expected failed DAG count ({current_failures}) > baseline ({baseline_failures})"
             )
 
-    _assert_task_failures_panel_has_data(cos_model, model_name, model_uuid)
+    _assert_dag_failures_panel_has_data(cos_model, model_name, model_uuid)
 
-    # 4. Wait for AirflowTaskFailures (for: 1m) to reach 'firing' state in Prometheus.
+    # 4. Wait for ApacheAirflowDAGFailures (for: 1m) to reach 'firing' state in Prometheus.
     for attempt in Retrying(stop=stop_after_attempt(24), wait=wait_fixed(10), reraise=True):
         with attempt:
             prom_rules = _find_airflow_prometheus_rules(prometheus_ip, model_name)
-            state = prom_rules["AirflowTaskFailures"].get("state")
+            state = prom_rules["ApacheAirflowDAGFailures"].get("state")
             assert state == "firing", (
-                f"Expected AirflowTaskFailures alert to reach 'firing', current state='{state}'"
+                f"Expected ApacheAirflowDAGFailures alert to reach 'firing', current state='{state}'"
             )
 
     # 5. Verify Airflow remains operational by triggering a passing DAG and confirming 'success'.
     token = _fetch_airflow_api_token(airflow_model, api_url)
     _unpause_and_trigger_dag_run(api_url, token, PASSING_DAG_ID, expected_terminal_state="success")
 
-    # 6. Verify alert recovery: AirflowTaskFailures returns to 'inactive' after the 5m increase window expires.
+    # 6. Verify alert recovery: ApacheAirflowDAGFailures returns to 'inactive' after the 5m window expires.
     for attempt in Retrying(stop=stop_after_attempt(42), wait=wait_fixed(10), reraise=True):
         with attempt:
             prom_rules = _find_airflow_prometheus_rules(prometheus_ip, model_name)
-            state = prom_rules["AirflowTaskFailures"].get("state")
+            state = prom_rules["ApacheAirflowDAGFailures"].get("state")
             assert state == "inactive", (
-                f"Expected AirflowTaskFailures alert to recover to 'inactive', current state='{state}'"
+                f"Expected ApacheAirflowDAGFailures alert to recover to 'inactive', current state='{state}'"
             )

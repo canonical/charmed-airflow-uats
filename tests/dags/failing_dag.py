@@ -1,11 +1,9 @@
 # Copyright 2026 Canonical Ltd.
 # See LICENSE file for licensing details.
 
-"""A minimal failing DAG used by the COS UAT to validate task failure metrics and alerts."""
+"""A minimal failing DAG used by the COS UAT to validate DAG failure metrics and alerts."""
 
 from __future__ import annotations
-
-from datetime import timedelta
 
 import pendulum
 from airflow.sdk import dag, task
@@ -17,8 +15,7 @@ from airflow.sdk import dag, task
     start_date=pendulum.datetime(2024, 1, 1, tz="UTC"),
     catchup=False,
     default_args={
-        "retries": 1,
-        "retry_delay": timedelta(seconds=35),
+        "retries": 0,
     },
     tags=["uat", "cos"],
 )
