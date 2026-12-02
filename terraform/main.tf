@@ -20,7 +20,7 @@ resource "juju_secret" "fernet_key" {
 
 # Deploy Charmed Airflow, passing the secret URI into coordinator config
 module "charmed_airflow" {
-  source = "git::https://github.com/canonical/charmed-airflow-solutions//modules/charmed-airflow?ref=wf-512-add-cos-configuration"
+  source = "git::https://github.com/canonical/charmed-airflow-solutions//modules/charmed-airflow?ref=track/3.1"
 
   model_uuid                  = var.airflow_model_uuid
   executor                    = var.executor
