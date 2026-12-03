@@ -1,19 +1,4 @@
 command:
-  prometheus-active:
-    exit-status: 0
-    exec: juju wait-for application --model "${cos_model_name}" prometheus --query='name == "prometheus" && status == "active"'
-    timeout: 60000
-
-  loki-active:
-    exit-status: 0
-    exec: juju wait-for application --model "${cos_model_name}" loki --query='name == "loki" && status == "active"'
-    timeout: 60000
-
-  grafana-active:
-    exit-status: 0
-    exec: juju wait-for application --model "${cos_model_name}" grafana --query='name == "grafana" && status == "active"'
-    timeout: 60000
-
   prometheus-ready:
     exit-status: 0
     exec: |-

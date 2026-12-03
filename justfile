@@ -81,24 +81,21 @@ apply airflow_model_name variables_file="" identity_model_name="" cos_model_name
     terraform -chdir=terraform apply -auto-approve ${tf_vars}
 
 [private]
-wait-for-active model_name:
+install-jubilant:
+    uv tool install "jubilant>=1.13.0"
+
+[private]
+wait-for-active model_name: (install-jubilant)
     #!/usr/bin/env bash
     set -euxo pipefail
 
-    timeout=900
-    elapsed=0
-    interval=15
-    while [ ${elapsed} -lt ${timeout} ]; do
-        if juju wait-for model "${model_name}" \
-            --query='forEach(applications, app => app.status == "active")' \
-            --timeout=${interval}s 2>/dev/null; then
-            echo "Model ${model_name} is active."
-            exit 0
-        fi
-        elapsed=$((elapsed + interval))
-    done
-    echo "Timed out waiting for model ${model_name} to become active" >&2
-    exit 1
+    if ! jubilant wait 'jubilant.all_active(status)' \
+        --model "${model_name}" \
+        --timeout 900; then
+        echo "Timed out waiting for model ${model_name} to become active" >&2
+        exit 1
+    fi
+    echo "Model ${model_name} is active."
 
 [private]
 configure-fernet-key model_name:
@@ -470,7 +467,7 @@ uats-kubernetes-executor airflow_model_name="airflow" pod_name="airflow-api-serv
 uats-cos airflow_model_name="airflow" cos_model_name="cos" dag_id="core_operations_sample_dag" failing_dag_id="cos_failing_sample_dag":
     #!/usr/bin/bash
     set -euxo pipefail
-    pid_file="/tmp/uats-cos-pf.pid"
+    export pid_file="/tmp/uats-cos-pf.pid"
     trap '
         ec=$?
         [ -f "${pid_file}" ] && kill "$(cat ${pid_file})" 2>/dev/null || true
