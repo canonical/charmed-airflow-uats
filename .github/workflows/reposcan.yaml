@@ -1,0 +1,39 @@
+name: Vulnerability Discovery and Identification
+
+on:
+  pull_request:
+  push:
+    branches:
+      - "track/*"
+  schedule:
+    - cron: '0 0 * * 0' # set weekly schedule
+
+permissions:
+  contents: read
+  security-events: write # upload SARIF to the code-scanning pane
+  pull-requests: write # post the results summary as a PR comment
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0 # full history so the secrets scan (history mode) has commits
+          persist-credentials: false
+
+      - uses: canonical/reposcan@55f9f01048e884f47dc34b658d2bf7de76fb03e7 # main branch
+        with:
+          secrets: true
+          sast: true
+          iac: true
+          workflow: true
+          sca: true
+          sbom: false # Do not generate SBOMs here
+          code-scanning: true
+          fail-on: none # fail at nothing, just report issues
+          pr-comment: true # Post the results summary as a pull-request comment to make it evident
