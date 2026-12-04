@@ -12,6 +12,18 @@ variable "identity_model_uuid" {
   default     = ""
 }
 
+variable "cos_model_uuid" {
+  description = "UUID of the Juju model hosting COS Lite. When empty, COS Lite is not deployed."
+  type        = string
+  default     = ""
+}
+
+variable "cos_configuration" {
+  description = "Whether to enable COS integration in the Charmed Airflow module."
+  type        = bool
+  default     = false
+}
+
 variable "executor" {
   description = "The executor type to deploy. When null, LocalExecutor is used. Supported values: \"kubernetes\"."
   type        = string

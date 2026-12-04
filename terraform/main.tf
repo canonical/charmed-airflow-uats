@@ -25,6 +25,7 @@ module "charmed_airflow" {
   model_uuid                  = var.airflow_model_uuid
   executor                    = var.executor
   airflow_kubernetes_executor = var.airflow_kubernetes_executor
+  cos_configuration           = var.cos_configuration
 
   postgresql = {
     units   = 1
@@ -58,4 +59,14 @@ module "git_integrator" {
   units      = var.git_integrator.units
   config     = var.git_integrator.config
   revision   = var.git_integrator.revision
+}
+
+module "cos_lite" {
+  count = var.cos_model_uuid != "" ? 1 : 0
+
+  source = "git::https://github.com/canonical/observability-stack//terraform/cos-lite?ref=tf-cos-lite-3.1.3"
+  model = {
+    uuid = var.cos_model_uuid
+  }
+  internal_tls = false
 }

@@ -14,6 +14,7 @@ destroy-model model_name:
 [private]
 add-model model_name: (destroy-model model_name)
     juju add-model ${model_name}
+    juju model-config -m ${model_name} automatically-retry-hooks=true update-status-hook-interval=10s
 
 [private]
 initialize:
@@ -23,7 +24,7 @@ initialize:
     fi
 
 [private]
-apply airflow_model_name variables_file="" identity_model_name="": (initialize)
+apply airflow_model_name variables_file="" identity_model_name="" cos_model_name="": (initialize)
     #!/usr/bin/bash
     set -euxo pipefail
 
@@ -35,13 +36,23 @@ apply airflow_model_name variables_file="" identity_model_name="": (initialize)
         IDENTITY_MODEL_UUID=""
     fi
 
-    identity_options=""
-
-    if [ -n "${IDENTITY_MODEL_UUID}" ]; then
-        identity_options+=" -var identity_model_uuid=${IDENTITY_MODEL_UUID}"
+    if [ -n "${cos_model_name}" ] && juju show-model "${cos_model_name}" > /dev/null 2>&1; then
+        COS_MODEL_UUID=$(juju show-model ${cos_model_name} --format=json | jq -er ".\"${cos_model_name}\"[\"model-uuid\"]")
+    else
+        COS_MODEL_UUID=""
     fi
 
-    tf_vars="-var airflow_model_uuid=${AIRFLOW_MODEL_UUID} ${identity_options}"
+    extra_options=""
+
+    if [ -n "${IDENTITY_MODEL_UUID}" ]; then
+        extra_options+=" -var identity_model_uuid=${IDENTITY_MODEL_UUID}"
+    fi
+
+    if [ -n "${COS_MODEL_UUID}" ]; then
+        extra_options+=" -var cos_model_uuid=${COS_MODEL_UUID}"
+    fi
+
+    tf_vars="-var airflow_model_uuid=${AIRFLOW_MODEL_UUID} ${extra_options}"
     if [ -n "${variables_file}" ]; then
         tf_vars+=" -var-file=../${variables_file}"
     fi
@@ -80,7 +91,6 @@ wait-for-active model_name: (install-jubilant)
 
     if ! jubilant wait 'jubilant.all_active(status)' \
         --model "${model_name}" \
-        --error 'jubilant.any_error(status)' \
         --timeout 900; then
         echo "Timed out waiting for model ${model_name} to become active" >&2
         exit 1
@@ -264,6 +274,17 @@ deploy-k8s-executor airflow_model_name:
 
     @echo "Charmed Airflow deployed successfully in model ${airflow_model_name}."
 
+# Deploy Charmed Airflow with COS Lite integration
+deploy-cos airflow_model_name="airflow" cos_model_name="cos":
+    just add-model ${cos_model_name}
+    just add-model ${airflow_model_name}
+
+    just apply ${airflow_model_name} "terraform/test/terraform_test_cos.tfvars" "" ${cos_model_name}
+
+    just configure-fernet-key ${airflow_model_name}
+
+    @echo "Charmed Airflow and COS Lite deployed successfully in models ${airflow_model_name} and ${cos_model_name}."
+
 # Deploy Canonical Identity Platform in a model
 # TODO: use terraform module to deploy the identity platform when feasible
 # https://github.com/canonical/charmed-airflow-uats/issues/8
@@ -328,15 +349,21 @@ get-system-state:
     echo "---"
     terraform -chdir=terraform state list || true
 
-# Destroy Charmed Airflow deployment (and optionally the identity model)
-destroy model_name identity_model_name="":
+# Destroy Charmed Airflow deployment (and optionally the identity and/or COS model)
+destroy model_name identity_model_name="" cos_model_name="":
     #!/usr/bin/bash
     set -euxo pipefail
 
     EXTRA_VARS=""
     if [ -n "${identity_model_name}" ]; then
         if IDENTITY_UUID=$(juju show-model ${identity_model_name} --format=json | jq -er ".\"${identity_model_name}\"[\"model-uuid\"]" 2>/dev/null); then
-            EXTRA_VARS="-var identity_model_uuid=${IDENTITY_UUID}"
+            EXTRA_VARS+=" -var identity_model_uuid=${IDENTITY_UUID}"
+        fi
+    fi
+
+    if [ -n "${cos_model_name}" ]; then
+        if COS_UUID=$(juju show-model ${cos_model_name} --format=json | jq -er ".\"${cos_model_name}\"[\"model-uuid\"]" 2>/dev/null); then
+            EXTRA_VARS+=" -var cos_model_uuid=${COS_UUID}"
         fi
     fi
 
@@ -352,6 +379,10 @@ destroy model_name identity_model_name="":
 
     if [ -n "${identity_model_name}" ]; then
         just destroy-model ${identity_model_name} || true
+    fi
+
+    if [ -n "${cos_model_name}" ]; then
+        just destroy-model ${cos_model_name} || true
     fi
 
 # Execute the UATs for the Airflow Identity integration
@@ -431,3 +462,44 @@ uats-kubernetes-executor airflow_model_name="airflow" pod_name="airflow-api-serv
     just unpause-dag ${dag_id}
 
     goss -g tests/goss/goss-kubernetes-executor.yaml validate
+
+# Execute the COS integration UATs for Charmed Airflow
+uats-cos airflow_model_name="airflow" cos_model_name="cos" dag_id="core_operations_sample_dag" failing_dag_id="cos_failing_sample_dag":
+    #!/usr/bin/bash
+    set -euxo pipefail
+    export pid_file="/tmp/uats-cos-pf.pid"
+    trap '
+        ec=$?
+        [ -f "${pid_file}" ] && kill "$(cat ${pid_file})" 2>/dev/null || true
+        if [ "${ec}" -ne 0 ]; then just destroy ${airflow_model_name} "" ${cos_model_name} || true; fi
+    ' EXIT
+
+    uv sync --active --group uats-core
+    pod_name="airflow-api-server-0"
+    api_url="http://localhost:8080"
+
+    just deploy-cos ${airflow_model_name} ${cos_model_name}
+    just wait-for-active ${cos_model_name}
+    just wait-for-active ${airflow_model_name}
+
+    just wait-for-airflow-process-ready ${airflow_model_name} ${pod_name}
+    just copy-local-dag ${airflow_model_name} "tests/dags/sample_dag.py"
+    just copy-local-dag ${airflow_model_name} "tests/dags/failing_dag.py"
+
+    just ensure-port-forward ${airflow_model_name} ${pod_name} ${pid_file}
+    just wait-for-api-health ${api_url}
+
+    set +x
+    export AIRFLOW_CLI_TOKEN=$(just fetch-access-token ${airflow_model_name} ${pod_name} ${api_url})
+    set -x
+
+    just wait-dag-parsed ${airflow_model_name} ${pid_file} ${dag_id} ${pod_name} 400
+    just wait-dag-parsed ${airflow_model_name} ${pid_file} ${failing_dag_id} ${pod_name} 400
+    just unpause-dag ${dag_id}
+
+    goss -g tests/goss/goss.yaml validate
+    goss -g tests/goss/goss-cos.yaml validate --retry-timeout 120s --sleep 5s
+
+    uv tool run --python 3.12 tox -e uats-cos -- \
+        --airflow-model="${airflow_model_name}" \
+        --cos-model="${cos_model_name}"

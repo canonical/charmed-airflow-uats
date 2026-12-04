@@ -17,7 +17,10 @@ format = [
 	"ruff",
 ]
 uat = [
+	"jubilant>=1.13.0",
 	"pytest",
+	"requests",
+	"tenacity",
 ]
 uats-core = [
     "apache-airflow-ctl>=0.1.5",
