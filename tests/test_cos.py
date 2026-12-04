@@ -156,15 +156,14 @@ def _unpause_and_trigger_dag_run(
             )
             status_resp.raise_for_status()
             state = status_resp.json().get("state")
-            if state in ("success", "failed") and state != expected_terminal_state:
-                raise AssertionError(
-                    f"DAG '{dag_id}' run '{run_id}' ended in unexpected state '{state}' "
-                    f"(expected '{expected_terminal_state}')"
-                )
-            assert state == expected_terminal_state, (
-                f"Waiting for DAG '{dag_id}' run '{run_id}' to reach "
-                f"'{expected_terminal_state}', current state='{state}'"
+            assert state in ("success", "failed"), (
+                f"Waiting for DAG '{dag_id}' run '{run_id}' to finish, current state='{state}'"
             )
+
+    assert state == expected_terminal_state, (
+        f"DAG '{dag_id}' run '{run_id}' ended in unexpected state '{state}' "
+        f"(expected '{expected_terminal_state}')"
+    )
     return run_id
 
 
@@ -265,11 +264,17 @@ def _query_grafana_panel_targets(
 
 
 def _frames_have_values(results: dict[str, dict]) -> bool:
-    """Return True if at least one returned data frame contains non-empty values."""
+    """Return True if at least one returned data frame contains non-null metric or log values."""
     for result in results.values():
         for frame in result.get("frames", []):
             values = frame.get("data", {}).get("values", [])
-            if values and any(len(col) > 0 for col in values):
+            fields = frame.get("schema", {}).get("fields", [])
+            value_columns = [
+                col
+                for idx, col in enumerate(values)
+                if idx >= len(fields) or fields[idx].get("type") != "time"
+            ] or values[1:]
+            if any(any(val is not None for val in col) for col in value_columns):
                 return True
     return False
 
